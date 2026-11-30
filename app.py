@@ -2,7 +2,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import json
 import os
-import time
 import numpy as np
 import pandas as pd
 import requests
@@ -93,7 +92,7 @@ if "buy_track_list" not in st.session_state:
 
 
 # =========================================================
-# 搜尋功能
+# 側邊欄搜尋與控制
 # =========================================================
 
 search_query = st.sidebar.text_input(
@@ -101,9 +100,18 @@ search_query = st.sidebar.text_input(
     placeholder="輸入代號或名稱 (例: 2330)",
 )
 
+history_days_limit = st.sidebar.slider(
+    "📊 歷史交易日抓取上限",
+    min_value=10,
+    max_value=25,
+    value=22,
+    step=1,
+    help="20日均價與模型至少需要 21 個交易日（含當日）；調低可加快初次載入速度。",
+)
+
 
 # =========================================================
-# 數值解析與穩定抓取 TWSE 資料（修正日期錯位與限流問題）
+# 數值解析與快速抓取 TWSE 資料
 # =========================================================
 
 def _parse_num(val):
@@ -205,7 +213,6 @@ def _parse_mi_index_payload(data):
                 "成交金額": tv,
             }
 
-        # 每日收盤行情表通常包含數百檔以上 4 碼股票
         if len(table_stocks) > len(m_dict):
             m_dict = table_stocks
 
@@ -260,7 +267,7 @@ def _parse_t86_payload(data):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def fetch_market_data():
+def fetch_market_data(max_days: int = 22):
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -273,72 +280,78 @@ def fetch_market_data():
         "X-Requested-With": "XMLHttpRequest",
     }
 
-    session = requests.Session()
-    session.headers.update(headers)
+    # 產生近 55 天內「非週末（週一至週五）」候選日期
+    now = datetime.now()
+    weekday_candidates = []
+    for offset in range(55):
+        dt = now - timedelta(days=offset)
+        if dt.weekday() < 5:
+            weekday_candidates.append(dt.strftime("%Y%m%d"))
 
-    def _get_json_with_retry(url, timeout=8, retries=2):
-        for attempt in range(retries + 1):
-            try:
-                res = session.get(url, timeout=timeout)
-                if res.status_code == 200:
-                    return res.json()
-            except Exception:
-                pass
-            if attempt < retries:
-                time.sleep(0.25 * (attempt + 1))
-        return None
-
-    # 1. 由近到遠探測最多 60 個日曆日，收集最近 25 個有效交易日（維持由新到舊順序）
-    curr = datetime.now()
-    valid_dates = []
-    historical_market = {}
-
-    for _ in range(60):
-        d_str = curr.strftime("%Y%m%d")
+    def fetch_mi_single(d_str):
         url = (
             "https://www.twse.com.tw/rwd/zh/afterTrading/"
             f"MI_INDEX?response=json&type=ALLBUT0999&date={d_str}"
         )
-        payload = _get_json_with_retry(url, timeout=7, retries=1)
-        parsed = _parse_mi_index_payload(payload)
-        if parsed and len(parsed) >= 100:
-            valid_dates.append(d_str)
-            historical_market[d_str] = parsed
-            if len(valid_dates) >= 25:
-                break
-        curr -= timedelta(days=1)
-        time.sleep(0.12)
+        try:
+            res = requests.get(url, headers=headers, timeout=3.5)
+            if res.status_code == 200:
+                parsed = _parse_mi_index_payload(res.json())
+                if parsed and len(parsed) >= 100:
+                    return d_str, parsed
+        except Exception:
+            pass
+        return d_str, None
 
+    market_by_date = {}
+    # 分批平行抓取，避免一次送出太多請求造成卡死或限流
+    batch_size = 8
+    for i in range(0, len(weekday_candidates), batch_size):
+        batch = weekday_candidates[i:i + batch_size]
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = {executor.submit(fetch_mi_single, d): d for d in batch}
+            for future in as_completed(futures):
+                d_str, parsed = future.result()
+                if parsed:
+                    market_by_date[d_str] = parsed
+        if len(market_by_date) >= max_days:
+            break
+
+    valid_dates = sorted(market_by_date.keys(), reverse=True)[:max_days]
     if not valid_dates:
         return {}, {}, {}, [], {}, {}, {}
 
+    historical_market = {d: market_by_date[d] for d in valid_dates}
     latest_date = valid_dates[0]
     prev_date = valid_dates[1] if len(valid_dates) > 1 else latest_date
 
     today_dict = historical_market[latest_date]
     prev_dict = historical_market[prev_date]
 
-    # 2. 針對前 10 個交易日平行抓取 T86，嚴格綁定對應日期 d_str
     inst_target_dates = valid_dates[:10]
 
-    def fetch_t86_for_date(d_str):
+    def fetch_t86_single(d_str):
         url = (
             "https://www.twse.com.tw/rwd/zh/fund/"
             f"T86?response=json&date={d_str}&selectType=ALLBUT0999"
         )
-        payload = _get_json_with_retry(url, timeout=8, retries=2)
-        return d_str, _parse_t86_payload(payload)
+        try:
+            res = requests.get(url, headers=headers, timeout=4.0)
+            if res.status_code == 200:
+                return d_str, _parse_t86_payload(res.json())
+        except Exception:
+            pass
+        return d_str, {}
 
     historical_inst = {d: {} for d in inst_target_dates}
     with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {executor.submit(fetch_t86_for_date, d): d for d in inst_target_dates}
+        futures = {executor.submit(fetch_t86_single, d): d for d in inst_target_dates}
         for future in as_completed(futures):
             d_str, t_map = future.result()
             historical_inst[d_str] = t_map
 
     latest_inst = historical_inst.get(latest_date, {})
 
-    # 3. 依已確認的交易日序列（由最新往回）計算連續買超天數
     fii_consec_days = {}
     sitc_consec_days = {}
 
@@ -380,7 +393,7 @@ def fetch_market_data():
 # 讀取資料
 # =========================================================
 
-with st.spinner("⏳ 正在取得 TWSE 交易日與法人資料，並計算籌碼擴散與 20日模型..."):
+with st.spinner("⏳ 正在快速取得 TWSE 交易日與法人資料..."):
     (
         today_dict,
         prev_dict,
@@ -389,7 +402,7 @@ with st.spinner("⏳ 正在取得 TWSE 交易日與法人資料，並計算籌�
         fii_consec_days,
         sitc_consec_days,
         historical_market,
-    ) = fetch_market_data()
+    ) = fetch_market_data(history_days_limit)
 
     latest_date = target_dates[0] if target_dates else datetime.now().strftime("%Y%m%d")
     prev_date = target_dates[1] if len(target_dates) > 1 else latest_date
@@ -400,7 +413,7 @@ if target_dates:
     st.sidebar.markdown("---")
     st.sidebar.success(
         f"📅 有效對應交易日：{latest_date}\n"
-        f"(對比前一日 {prev_date}，已載入 {len(target_dates)} 個交易日)\n"
+        f"(對比前一日 {prev_date}，共 {len(target_dates)} 日)\n"
         f"近期交易日：{preview_days}"
     )
     if st.sidebar.button("🔄 重新抓取 TWSE 資料"):
@@ -409,6 +422,9 @@ if target_dates:
 else:
     st.sidebar.markdown("---")
     st.sidebar.warning("⚠️ 暫無可用 TWSE 交易日資料，請稍後再試或檢查網路連線。")
+    if st.sidebar.button("🔄 重試抓取"):
+        fetch_market_data.clear()
+        st.rerun()
 
 
 # =========================================================

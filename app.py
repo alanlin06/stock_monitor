@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import json
 import os
+import time
 import numpy as np
 import pandas as pd
 import requests
@@ -92,7 +93,7 @@ if "buy_track_list" not in st.session_state:
 
 
 # =========================================================
-# 側邊欄搜尋與控制
+# 搜尋功能
 # =========================================================
 
 search_query = st.sidebar.text_input(
@@ -100,174 +101,13 @@ search_query = st.sidebar.text_input(
     placeholder="輸入代號或名稱 (例: 2330)",
 )
 
-history_days_limit = st.sidebar.slider(
-    "📊 歷史交易日抓取上限",
-    min_value=10,
-    max_value=25,
-    value=22,
-    step=1,
-    help="20日均價與模型至少需要 21 個交易日（含當日）；調低可加快初次載入速度。",
-)
-
 
 # =========================================================
-# 數值解析與快速抓取 TWSE 資料
+# 取得 TWSE 資料、歷史成交值與計算連續買超天數（平行加速版）
 # =========================================================
 
-def _parse_num(val):
-    if val is None:
-        return None
-    s = str(val).replace(",", "").strip()
-    if s in ["", "-", "--", "---", "X", "N/A", "nan", "None"]:
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        return None
-
-
-def _parse_mi_index_payload(data):
-    m_dict = {}
-    if not isinstance(data, dict) or data.get("stat") != "OK":
-        return m_dict
-
-    for table in data.get("tables", []):
-        rows = table.get("data", [])
-        if not rows or len(rows) < 50:
-            continue
-
-        fields = [str(col).strip() for col in table.get("fields", [])]
-        idx_code = 0
-        idx_name = 1
-        idx_tv = None
-        idx_high = 6
-        idx_close = 8
-        idx_dir = 9
-        idx_chg = 10
-
-        if fields:
-            for i, col_name in enumerate(fields):
-                if "證券代號" in col_name:
-                    idx_code = i
-                elif "證券名稱" in col_name:
-                    idx_name = i
-                elif "成交金額" in col_name:
-                    idx_tv = i
-                elif "最高價" in col_name:
-                    idx_high = i
-                elif "收盤價" in col_name:
-                    idx_close = i
-                elif "漲跌(+/-)" in col_name or col_name == "漲跌":
-                    idx_dir = i
-                elif "漲跌價差" in col_name:
-                    idx_chg = i
-
-        table_stocks = {}
-        for row in rows:
-            max_needed = max(idx_code, idx_name, idx_close)
-            if len(row) <= max_needed:
-                continue
-
-            code = str(row[idx_code]).strip()
-            if not (len(code) == 4 and code.isdigit()):
-                continue
-
-            close_p = _parse_num(row[idx_close])
-            if close_p is None or close_p <= 0:
-                continue
-
-            name = str(row[idx_name]).strip()
-
-            tv = 0.0
-            if idx_tv is not None and idx_tv < len(row):
-                parsed_tv = _parse_num(row[idx_tv])
-                if parsed_tv is not None:
-                    tv = parsed_tv
-            else:
-                for fallback_idx in (4, 5):
-                    if fallback_idx < len(row):
-                        parsed_tv = _parse_num(row[fallback_idx])
-                        if parsed_tv is not None:
-                            tv = parsed_tv
-                            break
-
-            high_p = close_p
-            if idx_high < len(row):
-                parsed_high = _parse_num(row[idx_high])
-                if parsed_high is not None and parsed_high > 0:
-                    high_p = parsed_high
-
-            dir_str = str(row[idx_dir]) if idx_dir < len(row) else ""
-            sign = -1.0 if ("-" in dir_str or "跌" in dir_str) else 1.0
-            chg_num = _parse_num(row[idx_chg]) if idx_chg < len(row) else 0.0
-            chg_val = (chg_num if chg_num is not None else 0.0) * sign
-
-            prev_p = close_p - chg_val
-            pct_val = (chg_val / prev_p) * 100.0 if prev_p > 0 else 0.0
-
-            table_stocks[code] = {
-                "官方名稱": name,
-                "收盤價": close_p,
-                "最高價": high_p,
-                "漲跌幅(%)": round(pct_val, 2),
-                "成交金額": tv,
-            }
-
-        if len(table_stocks) > len(m_dict):
-            m_dict = table_stocks
-
-    return m_dict
-
-
-def _parse_t86_payload(data):
-    t_map = {}
-    if not isinstance(data, dict) or data.get("stat") != "OK":
-        return t_map
-
-    rows = data.get("data", [])
-    if not rows:
-        return t_map
-
-    fields = [str(col).strip() for col in data.get("fields", [])]
-    idx_code = 0
-    idx_name = 1
-    idx_fii = 4
-    idx_sitc = 10
-
-    if fields:
-        for i, col_name in enumerate(fields):
-            if "證券代號" in col_name:
-                idx_code = i
-            elif "證券名稱" in col_name:
-                idx_name = i
-            elif "外陸資買賣超股數" in col_name or ("外資" in col_name and "買賣超" in col_name):
-                idx_fii = i
-            elif "投信買賣超股數" in col_name or ("投信" in col_name and "買賣超" in col_name):
-                idx_sitc = i
-
-    for row in rows:
-        if len(row) <= max(idx_code, idx_name, idx_fii, idx_sitc):
-            continue
-        code = str(row[idx_code]).strip()
-        if not (len(code) == 4 and code.isdigit()):
-            continue
-
-        f_val = _parse_num(row[idx_fii])
-        t_val = _parse_num(row[idx_sitc])
-        if f_val is None and t_val is None:
-            continue
-
-        t_map[code] = {
-            "官方名稱": str(row[idx_name]).strip(),
-            "外資淨買超股數": float(f_val if f_val is not None else 0.0),
-            "投信淨買超股數": float(t_val if t_val is not None else 0.0),
-        }
-
-    return t_map
-
-
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_market_data(max_days: int = 22):
+@st.cache_data(ttl=600)
+def fetch_market_data():
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -280,74 +120,148 @@ def fetch_market_data(max_days: int = 22):
         "X-Requested-With": "XMLHttpRequest",
     }
 
-    # 產生近 55 天內「非週末（週一至週五）」候選日期
-    now = datetime.now()
-    weekday_candidates = []
-    for offset in range(55):
-        dt = now - timedelta(days=offset)
-        if dt.weekday() < 5:
-            weekday_candidates.append(dt.strftime("%Y%m%d"))
+    def parse_mi_json(data):
+        m_dict = {}
+        if not isinstance(data, dict) or data.get("stat") != "OK":
+            return m_dict
+        for table in data.get("tables", []):
+            if "data" not in table:
+                continue
+            for row in table["data"]:
+                if len(row) < 11:
+                    continue
+                code = str(row[0]).strip()
+                if not (len(code) == 4 and code.isdigit()):
+                    continue
+                try:
+                    name = str(row[1]).strip()
+                    tv = 0.0
+                    try:
+                        tv = float(str(row[4]).replace(",", ""))
+                    except Exception:
+                        try:
+                            tv = float(str(row[5]).replace(",", ""))
+                        except Exception:
+                            pass
 
-    def fetch_mi_single(d_str):
+                    close_raw = str(row[8]).replace(",", "").strip()
+                    if close_raw in ["--", "-", ""]:
+                        continue
+                    close_p = float(close_raw)
+
+                    high_p = close_p
+                    try:
+                        high_raw = str(row[6]).replace(",", "").strip()
+                        if high_raw not in ["--", "-", ""]:
+                            high_p = float(high_raw)
+                    except Exception:
+                        pass
+
+                    sign = -1.0 if ("-" in str(row[9]) or "跌" in str(row[9])) else 1.0
+                    chg_raw = str(row[10]).replace(",", "").strip()
+                    if chg_raw not in ["--", "-", ""]:
+                        chg_val = float(chg_raw) * sign
+                    else:
+                        chg_val = 0.0
+
+                    prev_p = close_p - chg_val
+                    pct_val = (chg_val / prev_p) * 100 if prev_p > 0 else 0.0
+
+                    m_dict[code] = {
+                        "官方名稱": name,
+                        "收盤價": close_p,
+                        "最高價": high_p,
+                        "漲跌幅(%)": round(pct_val, 2),
+                        "成交金額": tv,
+                    }
+                except Exception:
+                    continue
+        return m_dict
+
+    def parse_t86_json(data):
+        t_map = {}
+        if not isinstance(data, dict) or data.get("stat") != "OK":
+            return t_map
+        for row in data.get("data", []):
+            if len(row) > 10:
+                code = str(row[0]).strip()
+                name = str(row[1]).strip()
+                if len(code) == 4 and code.isdigit():
+                    try:
+                        f_val = float(str(row[4]).replace(",", ""))
+                        t_val = float(str(row[10]).replace(",", ""))
+                        t_map[code] = {
+                            "官方名稱": name,
+                            "外資淨買超股數": f_val,
+                            "投信淨買超股數": t_val,
+                        }
+                    except Exception:
+                        pass
+        return t_map
+
+    def fetch_one_mi(d_str):
         url = (
             "https://www.twse.com.tw/rwd/zh/afterTrading/"
             f"MI_INDEX?response=json&type=ALLBUT0999&date={d_str}"
         )
         try:
-            res = requests.get(url, headers=headers, timeout=3.5)
+            res = requests.get(url, headers=headers, timeout=5)
             if res.status_code == 200:
-                parsed = _parse_mi_index_payload(res.json())
-                if parsed and len(parsed) >= 100:
+                parsed = parse_mi_json(res.json())
+                if len(parsed) > 0:
                     return d_str, parsed
         except Exception:
             pass
         return d_str, None
 
-    market_by_date = {}
-    # 分批平行抓取，避免一次送出太多請求造成卡死或限流
-    batch_size = 8
-    for i in range(0, len(weekday_candidates), batch_size):
-        batch = weekday_candidates[i:i + batch_size]
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            futures = {executor.submit(fetch_mi_single, d): d for d in batch}
-            for future in as_completed(futures):
-                d_str, parsed = future.result()
+    now = datetime.now()
+    candidate_dates = [
+        (now - timedelta(days=i)).strftime("%Y%m%d")
+        for i in range(60)
+    ]
+
+    found_market = {}
+    # 分批平行抓 MI_INDEX，湊滿 35 個交易日就提前結束
+    for i in range(0, len(candidate_dates), 10):
+        batch = candidate_dates[i:i + 10]
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = {executor.submit(fetch_one_mi, d): d for d in batch}
+            for fut in as_completed(futures):
+                d_str, parsed = fut.result()
                 if parsed:
-                    market_by_date[d_str] = parsed
-        if len(market_by_date) >= max_days:
+                    found_market[d_str] = parsed
+        if len(found_market) >= 35:
             break
 
-    valid_dates = sorted(market_by_date.keys(), reverse=True)[:max_days]
-    if not valid_dates:
+    dates = sorted(found_market.keys(), reverse=True)[:35]
+    if len(dates) == 0:
         return {}, {}, {}, [], {}, {}, {}
 
-    historical_market = {d: market_by_date[d] for d in valid_dates}
-    latest_date = valid_dates[0]
-    prev_date = valid_dates[1] if len(valid_dates) > 1 else latest_date
+    latest_date = dates[0]
+    prev_date = dates[1] if len(dates) > 1 else latest_date
 
-    today_dict = historical_market[latest_date]
-    prev_dict = historical_market[prev_date]
+    historical_market = {d: found_market[d] for d in dates[:30]}
+    today_dict = historical_market.get(latest_date, found_market[latest_date])
+    prev_dict = historical_market.get(prev_date, found_market.get(prev_date, today_dict))
 
-    inst_target_dates = valid_dates[:10]
-
-    def fetch_t86_single(d_str):
+    def fetch_one_t86(d_str):
         url = (
             "https://www.twse.com.tw/rwd/zh/fund/"
             f"T86?response=json&date={d_str}&selectType=ALLBUT0999"
         )
         try:
-            res = requests.get(url, headers=headers, timeout=4.0)
-            if res.status_code == 200:
-                return d_str, _parse_t86_payload(res.json())
+            r = requests.get(url, headers=headers, timeout=5)
+            if r.status_code == 200:
+                return d_str, parse_t86_json(r.json())
         except Exception:
             pass
         return d_str, {}
 
-    historical_inst = {d: {} for d in inst_target_dates}
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {executor.submit(fetch_t86_single, d): d for d in inst_target_dates}
-        for future in as_completed(futures):
-            d_str, t_map = future.result()
+    historical_inst = {}
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {executor.submit(fetch_one_t86, d): d for d in dates[:10]}
+        for fut in as_completed(futures):
+            d_str, t_map = fut.result()
             historical_inst[d_str] = t_map
 
     latest_inst = historical_inst.get(latest_date, {})
@@ -356,44 +270,36 @@ def fetch_market_data(max_days: int = 22):
     sitc_consec_days = {}
 
     all_codes = set()
-    for d_str in inst_target_dates:
+    for d_str in dates[:10]:
         all_codes.update(historical_inst.get(d_str, {}).keys())
 
     for code in all_codes:
         f_days = 0
-        for d_str in inst_target_dates:
-            day_data = historical_inst.get(d_str, {}).get(code)
-            if day_data is not None and day_data.get("外資淨買超股數", 0) > 0:
+        for d_str in dates[:10]:
+            day_data = historical_inst.get(d_str, {}).get(code, {})
+            if day_data.get("外資淨買超股數", 0) > 0:
                 f_days += 1
             else:
                 break
         fii_consec_days[code] = f_days
 
         s_days = 0
-        for d_str in inst_target_dates:
-            day_data = historical_inst.get(d_str, {}).get(code)
-            if day_data is not None and day_data.get("投信淨買超股數", 0) > 0:
+        for d_str in dates[:10]:
+            day_data = historical_inst.get(d_str, {}).get(code, {})
+            if day_data.get("投信淨買超股數", 0) > 0:
                 s_days += 1
             else:
                 break
         sitc_consec_days[code] = s_days
 
-    return (
-        today_dict,
-        prev_dict,
-        latest_inst,
-        valid_dates,
-        fii_consec_days,
-        sitc_consec_days,
-        historical_market,
-    )
+    return today_dict, prev_dict, latest_inst, dates, fii_consec_days, sitc_consec_days, historical_market
 
 
 # =========================================================
 # 讀取資料
 # =========================================================
 
-with st.spinner("⏳ 正在快速取得 TWSE 交易日與法人資料..."):
+with st.spinner("⏳ 正在取得市場資料並計算籌碼擴散、蓄勢指標與 20日價格模型..."):
     (
         today_dict,
         prev_dict,
@@ -402,29 +308,15 @@ with st.spinner("⏳ 正在快速取得 TWSE 交易日與法人資料..."):
         fii_consec_days,
         sitc_consec_days,
         historical_market,
-    ) = fetch_market_data(history_days_limit)
+    ) = fetch_market_data()
 
     latest_date = target_dates[0] if target_dates else datetime.now().strftime("%Y%m%d")
     prev_date = target_dates[1] if len(target_dates) > 1 else latest_date
 
 
-if target_dates:
-    preview_days = "、".join(target_dates[:5])
+if latest_date:
     st.sidebar.markdown("---")
-    st.sidebar.success(
-        f"📅 有效對應交易日：{latest_date}\n"
-        f"(對比前一日 {prev_date}，共 {len(target_dates)} 日)\n"
-        f"近期交易日：{preview_days}"
-    )
-    if st.sidebar.button("🔄 重新抓取 TWSE 資料"):
-        fetch_market_data.clear()
-        st.rerun()
-else:
-    st.sidebar.markdown("---")
-    st.sidebar.warning("⚠️ 暫無可用 TWSE 交易日資料，請稍後再試或檢查網路連線。")
-    if st.sidebar.button("🔄 重試抓取"):
-        fetch_market_data.clear()
-        st.rerun()
+    st.sidebar.success(f"📅 有效對應交易日：{latest_date}\n(對比 {prev_date})")
 
 
 # =========================================================
@@ -439,7 +331,6 @@ def get_top_n_amt_codes(m_dict, n=100):
     )
     return [item[0] for item in s[:n]]
 
-
 def get_top_n_fii_codes(inst_map, n=100):
     s = sorted(
         [(code, data["外資淨買超股數"]) for code, data in inst_map.items()],
@@ -448,7 +339,6 @@ def get_top_n_fii_codes(inst_map, n=100):
     )
     return [item[0] for item in s[:n]]
 
-
 def get_top_n_sitc_codes(inst_map, n=100):
     s = sorted(
         [(code, data["投信淨買超股數"]) for code, data in inst_map.items()],
@@ -456,7 +346,6 @@ def get_top_n_sitc_codes(inst_map, n=100):
         reverse=True,
     )
     return [item[0] for item in s[:n]]
-
 
 amt_top100_codes = get_top_n_amt_codes(today_dict, 100)
 fii_top100_codes = get_top_n_fii_codes(latest_inst, 100)
@@ -468,25 +357,17 @@ def get_inst_info(code):
 
 
 # =========================================================
-# 計算 20 日平均成交值與 20日價格模型指標（嚴格依 target_dates 排序）
+# 計算 20 日平均成交值與 20日價格模型指標
 # =========================================================
-
-def _ordered_history_dates():
-    if target_dates:
-        return [d for d in target_dates if d in historical_market]
-    return sorted(historical_market.keys(), reverse=True)
-
 
 def calculate_amt_20d_metrics(code, today_amt):
     if today_amt <= 0 or not historical_market:
         return 0.0, 0.0
 
-    ordered_dates = _ordered_history_dates()
-    latest_d = ordered_dates[0] if ordered_dates else None
-
     historical_values = []
-    for d_str in ordered_dates:
-        if latest_d and d_str == latest_d:
+    sorted_dates = sorted(historical_market.keys(), reverse=True)
+    for d_str in sorted_dates:
+        if target_dates and d_str == target_dates[0]:
             continue
         day_data = historical_market.get(d_str, {})
         if code in day_data:
@@ -496,7 +377,7 @@ def calculate_amt_20d_metrics(code, today_amt):
         if len(historical_values) >= 20:
             break
 
-    if not historical_values:
+    if len(historical_values) == 0:
         return 0.0, 0.0
 
     avg_20d = float(np.mean(historical_values))
@@ -508,19 +389,23 @@ def calculate_ai_20_model(code, current_close):
     if not historical_market or current_close <= 0:
         return 0.0, "🟡 【盤整震盪 - 資料不足】"
 
-    ordered_dates = _ordered_history_dates()
-    latest_d = ordered_dates[0] if ordered_dates else None
-
     historical_prices = []
-    for d_str in ordered_dates:
-        if latest_d and d_str == latest_d:
+    latest_date_val = target_dates[0] if target_dates else None
+
+    sorted_dates = sorted(historical_market.keys(), reverse=True)
+
+    for d_str in sorted_dates:
+        if latest_date_val and d_str == latest_date_val:
             continue
+
         day_data = historical_market.get(d_str, {})
         if code not in day_data:
             continue
+
         p = day_data[code].get("收盤價", 0)
         if p > 0:
             historical_prices.append(float(p))
+
         if len(historical_prices) >= 20:
             break
 
@@ -561,6 +446,8 @@ def calculate_ai_20_model(code, current_close):
 
 def build_dataframe_for_codes(codes_list):
     rows = []
+    sorted_dates = sorted(historical_market.keys(), reverse=True)
+    prev_day_dict = historical_market.get(sorted_dates[1], {}) if len(sorted_dates) > 1 else {}
 
     for c in codes_list:
         if c not in today_dict:
@@ -588,8 +475,8 @@ def build_dataframe_for_codes(codes_list):
         ai20_score, ai20_status = calculate_ai_20_model(c, close_p)
 
         signal_light = "⚪ 正常"
-        if c in prev_dict:
-            prev_high = prev_dict[c].get("最高價", prev_dict[c].get("收盤價", 0))
+        if c in prev_day_dict:
+            prev_high = prev_day_dict[c].get("最高價", prev_day_dict[c].get("收盤價", 0))
             if prev_high > 0 and close_p > prev_high:
                 signal_light = "🔴 【突破前高/過熱紅燈】"
 
@@ -749,37 +636,58 @@ grp_common = build_common_group_summary(df_fii, df_sitc)
 # =========================================================
 
 def update_buy_tracking_list():
+    current_track = st.session_state.buy_track_list.copy()
+
     sitc_map = {}
     if not df_sitc.empty:
         sitc_map = df_sitc.set_index("代號")["投本比(%)"].to_dict()
 
-    fii_map = {}
-    if not df_fii.empty:
-        fii_map = df_fii.set_index("代號")["外本比(%)"].to_dict()
+    active_buy_codes = set()
 
-    candidate_rows = {}
-    for df_source in [df_fii, df_sitc]:
-        if not df_source.empty:
-            for _, r in df_source.iterrows():
-                code = str(r["代號"])
-                if code not in candidate_rows:
-                    candidate_rows[code] = r
+    if not df_fii.empty:
+        for _, r in df_fii.iterrows():
+            code = str(r["代號"])
+            model_status = str(r["AI-20日模型狀態"])
+            fii_ratio = float(r["外本比(%)"])
+            sitc_ratio = float(sitc_map.get(code, 0.0))
+
+            if "建議買進" in model_status and fii_ratio > 0 and sitc_ratio > 0:
+                active_buy_codes.add(code)
+
+    if not df_sitc.empty:
+        for _, r in df_sitc.iterrows():
+            code = str(r["代號"])
+            model_status = str(r["AI-20日模型狀態"])
+            sitc_ratio = float(r["投本比(%)"])
+
+            fii_ratio = 0.0
+            if not df_fii.empty:
+                sub_fii = df_fii[df_fii["代號"].astype(str) == code]
+                if not sub_fii.empty:
+                    fii_ratio = float(sub_fii.iloc[0]["外本比(%)"])
+
+            if "建議買進" in model_status and fii_ratio > 0 and sitc_ratio > 0:
+                active_buy_codes.add(code)
 
     updated_track = {}
-    for code, info_row in candidate_rows.items():
-        model_status = str(info_row["AI-20日模型狀態"])
-        fii_ratio = float(fii_map.get(code, info_row.get("外本比(%)", 0.0)))
-        sitc_ratio = float(sitc_map.get(code, info_row.get("投本比(%)", 0.0)))
+    for code in active_buy_codes:
+        info_row = None
+        for df_source in [df_fii, df_sitc]:
+            if not df_source.empty:
+                sub = df_source[df_source["代號"].astype(str) == code]
+                if not sub.empty:
+                    info_row = sub.iloc[0]
+                    break
 
-        if "建議買進" in model_status and fii_ratio > 0 and sitc_ratio > 0:
+        if info_row is not None:
             updated_track[code] = {
                 "官方名稱": info_row["官方名稱"],
                 "族群": info_row["族群"],
                 "突破燈號": info_row["突破燈號"],
-                "AI-20日模型狀態": model_status,
-                "外本比(%)": round(fii_ratio, 3),
-                "投本比(%)": round(sitc_ratio, 3),
-                "雙法人合佔比(%)": round(fii_ratio + sitc_ratio, 3),
+                "AI-20日模型狀態": info_row["AI-20日模型狀態"],
+                "外本比(%)": info_row.get("外本比(%)", 0.0),
+                "投本比(%)": info_row.get("投本比(%)", float(sitc_map.get(code, 0.0))),
+                "雙法人合佔比(%)": info_row.get("雙法人合佔比(%)", round(info_row.get("外本比(%)", 0.0) + float(sitc_map.get(code, 0.0)), 3)),
                 "收盤價": info_row["收盤價"],
                 "漲跌幅(%)": info_row["漲跌幅(%)"],
                 "最後更新日": latest_date,
@@ -853,13 +761,9 @@ df_consensus = build_market_consensus(df_fii, df_sitc, grp_common)
 
 
 if search_query:
-    q = search_query.strip()
     for d in [df_consensus, df_amt, df_fii, df_sitc]:
         if not d.empty:
-            match = (
-                d["代號"].astype(str).str.contains(q, case=False, na=False, regex=False)
-                | d["官方名稱"].astype(str).str.contains(q, case=False, na=False, regex=False)
-            )
+            match = d["代號"].str.contains(search_query) | d["官方名稱"].str.contains(search_query)
             d.drop(d.index[~match], inplace=True)
 
 
@@ -969,7 +873,7 @@ with tab1:
                 key="ed_buy_group_selection",
             )
 
-            selected_groups = edited_group_counts[edited_group_counts["選取"].astype(bool)]["族群"].tolist()
+            selected_groups = edited_group_counts[edited_group_counts["選取"] == True]["族群"].tolist()
 
             st.markdown("---")
             st.markdown("#### 🎯 建議買進清單中的族群個股明細")
@@ -1101,7 +1005,7 @@ with tab6:
     else:
         st.info("目前無符合條件的外資買超資料。")
 
-    st.markdown("#### 🏛️ 投信買超 TOP 100")
+    st.markdown("#### 🏛️ 投信族群雷達")
     if not df_sitc.empty:
         ed_sitc = st.data_editor(
             df_sitc,

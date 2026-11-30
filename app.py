@@ -2,6 +2,8 @@ from datetime import datetime, timedelta
 import json
 import os
 import time
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
 import requests
@@ -11,6 +13,8 @@ import streamlit as st
 # =========================================================
 # 基本設定
 # =========================================================
+
+TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
 st.set_page_config(
     page_title="台股市場共識策略",
@@ -92,13 +96,112 @@ if "buy_track_list" not in st.session_state:
 
 
 # =========================================================
-# 搜尋功能
+# 側邊欄搜尋與快取控制
 # =========================================================
 
 search_query = st.sidebar.text_input(
     "🔍 側邊欄快速查找台股",
     placeholder="輸入代號或名稱 (例: 2330)",
 )
+
+if st.sidebar.button("🔄 強制重新抓取最新資料", use_container_width=True):
+    st.cache_data.clear()
+    st.rerun()
+
+
+# =========================================================
+# 輔助解析函式：動態對應 TWSE MI_INDEX 欄位
+# =========================================================
+
+def _find_col_index(fields, candidates, fallback=None):
+    cleaned = [str(col).replace(" ", "").strip() for col in fields]
+    for cand in candidates:
+        cand_clean = cand.replace(" ", "").strip()
+        for idx, col in enumerate(cleaned):
+            if cand_clean == col or cand_clean in col:
+                return idx
+    return fallback
+
+
+def _parse_mi_index_payload(payload):
+    m_dict = {}
+    if not isinstance(payload, dict) or payload.get("stat") != "OK":
+        return m_dict
+
+    for table in payload.get("tables", []):
+        rows = table.get("data", [])
+        if not rows:
+            continue
+
+        fields = table.get("fields", [])
+        idx_code = _find_col_index(fields, ["證券代號", "股票代號"], fallback=0)
+        idx_name = _find_col_index(fields, ["證券名稱", "股票名稱"], fallback=1)
+        idx_tv = _find_col_index(fields, ["成交金額"], fallback=4)
+        idx_high = _find_col_index(fields, ["最高價"], fallback=6)
+        idx_close = _find_col_index(fields, ["收盤價"], fallback=8)
+        idx_dir = _find_col_index(fields, ["漲跌(+/-)", "漲跌"], fallback=9)
+        idx_chg = _find_col_index(fields, ["漲跌價差"], fallback=10)
+
+        matched_stock_rows = 0
+
+        for row in rows:
+            max_needed = max(idx_code, idx_name, idx_close)
+            if len(row) <= max_needed:
+                continue
+
+            code = str(row[idx_code]).strip()
+            if not (len(code) == 4 and code.isdigit()):
+                continue
+
+            try:
+                name = str(row[idx_name]).strip()
+
+                close_raw = str(row[idx_close]).replace(",", "").strip()
+                if close_raw in ["--", "-", "", "None"]:
+                    continue
+                close_p = float(close_raw)
+                if close_p <= 0:
+                    continue
+
+                tv = 0.0
+                if idx_tv is not None and len(row) > idx_tv:
+                    tv_raw = str(row[idx_tv]).replace(",", "").strip()
+                    if tv_raw not in ["--", "-", "", "None"]:
+                        tv = float(tv_raw)
+
+                high_p = close_p
+                if idx_high is not None and len(row) > idx_high:
+                    high_raw = str(row[idx_high]).replace(",", "").strip()
+                    if high_raw not in ["--", "-", "", "None"]:
+                        high_p = float(high_raw)
+
+                chg_val = 0.0
+                if idx_chg is not None and len(row) > idx_chg:
+                    chg_raw = str(row[idx_chg]).replace(",", "").strip()
+                    if chg_raw not in ["--", "-", "", "None"]:
+                        raw_num = float(chg_raw)
+                        dir_str = str(row[idx_dir]) if (idx_dir is not None and len(row) > idx_dir) else ""
+                        sign = -1.0 if ("-" in dir_str or "跌" in dir_str or raw_num < 0) else 1.0
+                        chg_val = abs(raw_num) * sign
+
+                prev_p = close_p - chg_val
+                pct_val = (chg_val / prev_p) * 100 if prev_p > 0 else 0.0
+
+                m_dict[code] = {
+                    "官方名稱": name,
+                    "收盤價": close_p,
+                    "最高價": high_p,
+                    "漲跌幅(%)": round(pct_val, 2),
+                    "成交金額": tv,
+                }
+                matched_stock_rows += 1
+            except Exception:
+                continue
+
+        if matched_stock_rows >= 50:
+            break
+
+    return m_dict
 
 
 # =========================================================
@@ -122,26 +225,36 @@ def fetch_market_data():
     session = requests.Session()
     session.headers.update(headers)
 
-    curr = datetime.now()
-    dates = []
-
-    for i in range(50):
-        d_str = curr.strftime("%Y%m%d")
-        test_url = (
+    def fetch_mi_index_dict(d_str):
+        url = (
             "https://www.twse.com.tw/rwd/zh/afterTrading/"
             f"MI_INDEX?response=json&type=ALLBUT0999&date={d_str}"
         )
-        try:
-            res = session.get(test_url, timeout=4)
-            if res.status_code == 200:
-                data = res.json()
-                if data.get("stat") == "OK" and len(data.get("tables", [])) > 0:
-                    dates.append(d_str)
-                    if len(dates) >= 35:
-                        break
-        except Exception:
-            pass
-        curr -= timedelta(days=1)
+        for attempt in range(2):
+            try:
+                res = session.get(url, timeout=6)
+                if res.status_code == 200:
+                    parsed = _parse_mi_index_payload(res.json())
+                    if len(parsed) >= 50:
+                        return parsed
+            except Exception:
+                pass
+            time.sleep(0.05 * (attempt + 1))
+        return {}
+
+    curr_dt = datetime.now(TAIPEI_TZ)
+    dates = []
+    historical_market = {}
+
+    for _ in range(55):
+        d_str = curr_dt.strftime("%Y%m%d")
+        day_map = fetch_mi_index_dict(d_str)
+        if len(day_map) >= 50:
+            dates.append(d_str)
+            historical_market[d_str] = day_map
+            if len(dates) >= 30:
+                break
+        curr_dt -= timedelta(days=1)
         time.sleep(0.03)
 
     if len(dates) == 0:
@@ -150,17 +263,21 @@ def fetch_market_data():
     latest_date = dates[0]
     prev_date = dates[1] if len(dates) > 1 else latest_date
 
+    today_dict = historical_market.get(latest_date, {})
+    prev_dict = historical_market.get(prev_date, {})
+
     historical_inst = {}
     for d_str in dates[:10]:
-        target_d = d_str
+        target_dt = datetime.strptime(d_str, "%Y%m%d")
         t_map = {}
-        for _ in range(3):
+        for _ in range(4):
+            target_d = target_dt.strftime("%Y%m%d")
             url = (
                 "https://www.twse.com.tw/rwd/zh/fund/"
                 f"T86?response=json&date={target_d}&selectType=ALLBUT0999"
             )
             try:
-                r = session.get(url, timeout=5)
+                r = session.get(url, timeout=6)
                 if r.status_code == 200:
                     d = r.json()
                     if d.get("stat") == "OK" and "data" in d and len(d["data"]) > 0:
@@ -179,11 +296,11 @@ def fetch_market_data():
                                         }
                                     except Exception:
                                         pass
-                        break 
+                        if t_map:
+                            break
             except Exception:
                 pass
-            dt = datetime.strptime(target_d, "%Y%m%d") - timedelta(days=1)
-            target_d = dt.strftime("%Y%m%d")
+            target_dt -= timedelta(days=1)
             time.sleep(0.03)
         historical_inst[d_str] = t_map
 
@@ -191,7 +308,7 @@ def fetch_market_data():
 
     fii_consec_days = {}
     sitc_consec_days = {}
-    
+
     all_codes = set()
     for d_str in dates[:10]:
         all_codes.update(historical_inst.get(d_str, {}).keys())
@@ -215,82 +332,15 @@ def fetch_market_data():
                 break
         sitc_consec_days[code] = s_days
 
-    def get_day_market(d_str):
-        m_dict = {}
-        url = (
-            "https://www.twse.com.tw/rwd/zh/afterTrading/"
-            f"MI_INDEX?response=json&type=ALLBUT0999&date={d_str}"
-        )
-        try:
-            res = session.get(url, timeout=6)
-            if res.status_code == 200:
-                data = res.json()
-                if data.get("stat") == "OK":
-                    for table in data.get("tables", []):
-                        if "data" not in table:
-                            continue
-                        for row in table["data"]:
-                            if len(row) < 11:
-                                continue
-                            code = str(row[0]).strip()
-                            if not (len(code) == 4 and code.isdigit()):
-                                continue
-                            try:
-                                name = str(row[1]).strip()
-                                tv = 0.0
-                                try:
-                                    tv = float(str(row[4]).replace(",", ""))
-                                except Exception:
-                                    try:
-                                        tv = float(str(row[5]).replace(",", ""))
-                                    except Exception:
-                                        pass
-
-                                close_raw = str(row[8]).replace(",", "").strip()
-                                if close_raw in ["--", "-", ""]:
-                                    continue
-                                close_p = float(close_raw)
-
-                                high_p = close_p
-                                try:
-                                    high_raw = str(row[6]).replace(",", "").strip()
-                                    if high_raw not in ["--", "-", ""]:
-                                        high_p = float(high_raw)
-                                except Exception:
-                                    pass
-
-                                sign = -1.0 if ("-" in str(row[9]) or "跌" in str(row[9])) else 1.0
-                                chg_raw = str(row[10]).replace(",", "").strip()
-                                if chg_raw not in ["--", "-", ""]:
-                                    chg_val = float(chg_raw) * sign
-                                else:
-                                    chg_val = 0.0
-
-                                prev_p = close_p - chg_val
-                                pct_val = (chg_val / prev_p) * 100 if prev_p > 0 else 0.0
-
-                                m_dict[code] = {
-                                    "官方名稱": name,
-                                    "收盤價": close_p,
-                                    "最高價": high_p,
-                                    "漲跌幅(%)": round(pct_val, 2),
-                                    "成交金額": tv,
-                                }
-                            except Exception:
-                                continue
-        except Exception:
-            pass
-        return m_dict
-
-    today_dict = get_day_market(latest_date)
-    prev_dict = get_day_market(prev_date)
-
-    historical_market = {}
-    for d_str in dates[:30]:
-        historical_market[d_str] = get_day_market(d_str)
-        time.sleep(0.02)
-
-    return today_dict, prev_dict, latest_inst, dates, fii_consec_days, sitc_consec_days, historical_market
+    return (
+        today_dict,
+        prev_dict,
+        latest_inst,
+        dates,
+        fii_consec_days,
+        sitc_consec_days,
+        historical_market,
+    )
 
 
 # =========================================================
@@ -308,13 +358,17 @@ with st.spinner("⏳ 正在取得市場資料並計算籌碼擴散、蓄勢指�
         historical_market,
     ) = fetch_market_data()
 
-    latest_date = target_dates[0] if target_dates else datetime.now().strftime("%Y%m%d")
+    has_valid_market = len(target_dates) > 0 and len(today_dict) > 0
+    latest_date = target_dates[0] if has_valid_market else None
     prev_date = target_dates[1] if len(target_dates) > 1 else latest_date
 
 
 if latest_date:
     st.sidebar.markdown("---")
     st.sidebar.success(f"📅 有效對應交易日：{latest_date}\n(對比 {prev_date})")
+else:
+    st.sidebar.markdown("---")
+    st.sidebar.warning("⚠️ 目前尚未取得有效交易日資料，請稍後再試或點擊重新抓取。")
 
 
 # =========================================================
@@ -329,6 +383,7 @@ def get_top_n_amt_codes(m_dict, n=100):
     )
     return [item[0] for item in s[:n]]
 
+
 def get_top_n_fii_codes(inst_map, n=100):
     s = sorted(
         [(code, data["外資淨買超股數"]) for code, data in inst_map.items()],
@@ -337,6 +392,7 @@ def get_top_n_fii_codes(inst_map, n=100):
     )
     return [item[0] for item in s[:n]]
 
+
 def get_top_n_sitc_codes(inst_map, n=100):
     s = sorted(
         [(code, data["投信淨買超股數"]) for code, data in inst_map.items()],
@@ -344,6 +400,7 @@ def get_top_n_sitc_codes(inst_map, n=100):
         reverse=True,
     )
     return [item[0] for item in s[:n]]
+
 
 amt_top100_codes = get_top_n_amt_codes(today_dict, 100)
 fii_top100_codes = get_top_n_fii_codes(latest_inst, 100)
@@ -359,14 +416,13 @@ def get_inst_info(code):
 # =========================================================
 
 def calculate_amt_20d_metrics(code, today_amt):
-    if today_amt <= 0 or not historical_market:
+    if today_amt <= 0 or not historical_market or not target_dates:
         return 0.0, 0.0
 
     historical_values = []
-    sorted_dates = sorted(historical_market.keys(), reverse=True)
-    for d_str in sorted_dates:
-        if target_dates and d_str == target_dates[0]:
-            continue
+    ordered_past_dates = target_dates[1:]
+
+    for d_str in ordered_past_dates:
         day_data = historical_market.get(d_str, {})
         if code in day_data:
             amt = day_data[code].get("成交金額", 0)
@@ -384,18 +440,13 @@ def calculate_amt_20d_metrics(code, today_amt):
 
 
 def calculate_ai_20_model(code, current_close):
-    if not historical_market or current_close <= 0:
+    if not historical_market or not target_dates or current_close <= 0:
         return 0.0, "🟡 【盤整震盪 - 資料不足】"
 
     historical_prices = []
-    latest_date_val = target_dates[0] if target_dates else None
+    ordered_past_dates = target_dates[1:]
 
-    sorted_dates = sorted(historical_market.keys(), reverse=True)
-
-    for d_str in sorted_dates:
-        if latest_date_val and d_str == latest_date_val:
-            continue
-
+    for d_str in ordered_past_dates:
         day_data = historical_market.get(d_str, {})
         if code not in day_data:
             continue
@@ -444,8 +495,6 @@ def calculate_ai_20_model(code, current_close):
 
 def build_dataframe_for_codes(codes_list):
     rows = []
-    sorted_dates = sorted(historical_market.keys(), reverse=True)
-    prev_day_dict = historical_market.get(sorted_dates[1], {}) if len(sorted_dates) > 1 else {}
 
     for c in codes_list:
         if c not in today_dict:
@@ -473,8 +522,8 @@ def build_dataframe_for_codes(codes_list):
         ai20_score, ai20_status = calculate_ai_20_model(c, close_p)
 
         signal_light = "⚪ 正常"
-        if c in prev_day_dict:
-            prev_high = prev_day_dict[c].get("最高價", prev_day_dict[c].get("收盤價", 0))
+        if c in prev_dict:
+            prev_high = prev_dict[c].get("最高價", prev_dict[c].get("收盤價", 0))
             if prev_high > 0 and close_p > prev_high:
                 signal_light = "🔴 【突破前高/過熱紅燈】"
 
@@ -521,497 +570,4 @@ def build_group_summary(df, investor="外資"):
         if positive_count > 0:
             sqrt_values = np.sqrt(positive[ratio_col].clip(lower=0))
             sqrt_strength_mean = float(sqrt_values.mean())
-            sqrt_strength_sum = float(sqrt_values.sum())
-            ratio_median = float(positive[ratio_col].median())
-        else:
-            sqrt_strength_mean = 0.0
-            sqrt_strength_sum = 0.0
-            ratio_median = 0.0
-
-        total_amt = float(sub["成交值(億)"].sum())
-        avg_amt = total_amt / total_stocks if total_stocks else 0.0
-        market_attention = float(np.log1p(max(total_amt, 0.0)))
-        temperature = diffusion * sqrt_strength_mean * market_attention * 10.0
-
-        group_rows.append({
-            "族群": g_name,
-            "追蹤個股數": total_stocks,
-            f"{investor}正向數": positive_count,
-            f"{investor}擴散度(%)": round(diffusion * 100, 1),
-            f"{investor}√強度": round(sqrt_strength_mean, 3),
-            f"{investor}√強度總和": round(sqrt_strength_sum, 3),
-            f"{investor}本比中位數(%)": round(ratio_median, 3),
-            "總成交值億": round(total_amt, 2),
-            "平均成交值億": round(avg_amt, 2),
-            "市場注意力": round(market_attention, 3),
-            f"{investor}族群溫度": round(temperature, 2),
-            "平均漲跌幅(%)": round(sub["漲跌幅(%)"].mean(), 2),
-            f"{investor}平均連買日": round(
-                sub[f"{investor}連買日"].mean(), 1
-            ),
-        })
-
-    result = pd.DataFrame(group_rows)
-    if not result.empty:
-        result = result.sort_values(
-            by=[f"{investor}族群溫度", f"{investor}擴散度(%)", "總成交值億"],
-            ascending=False
-        ).reset_index(drop=True)
-
-    return result
-
-
-def build_common_group_summary(d_fii, d_sitc):
-    if d_fii.empty or d_sitc.empty:
-        return pd.DataFrame()
-
-    fii = d_fii[["代號", "族群", "外本比(%)", "成交值(億)"]].copy()
-    sitc = d_sitc[["代號", "投本比(%)"]].copy()
-
-    merged = fii.merge(sitc, on="代號", how="inner")
-    if merged.empty:
-        return pd.DataFrame()
-
-    rows = []
-    for g_name, sub in merged.groupby("族群", dropna=False):
-        fii_positive = sub[sub["外本比(%)"] > 0]
-        sitc_positive = sub[sub["投本比(%)"] > 0]
-        common = sub[(sub["外本比(%)"] > 0) & (sub["投本比(%)"] > 0)]
-
-        total = len(sub)
-        common_count = len(common)
-        common_diffusion = common_count / total if total else 0.0
-
-        if common_count:
-            fii_sqrt = np.sqrt(common["外本比(%)"].clip(lower=0))
-            sitc_sqrt = np.sqrt(common["投本比(%)"].clip(lower=0))
-            common_strength = float(((fii_sqrt + sitc_sqrt) / 2).mean())
-        else:
-            common_strength = 0.0
-
-        total_amt = float(sub["成交值(億)"].sum())
-        attention = float(np.log1p(max(total_amt, 0.0)))
-        temperature = common_diffusion * common_strength * attention * 10.0
-
-        rows.append({
-            "族群": g_name,
-            "共同追蹤個股數": total,
-            "外資正向數": len(fii_positive),
-            "投信正向數": len(sitc_positive),
-            "雙法人共同數": common_count,
-            "共同擴散度(%)": round(common_diffusion * 100, 1),
-            "共同√強度": round(common_strength, 3),
-            "總成交值億": round(total_amt, 2),
-            "市場注意力": round(attention, 3),
-            "雙法人共同溫度": round(temperature, 2),
-        })
-
-    result = pd.DataFrame(rows)
-    if not result.empty:
-        result = result.sort_values(
-            by=["雙法人共同溫度", "共同擴散度(%)", "總成交值億"],
-            ascending=False
-        ).reset_index(drop=True)
-
-    return result
-
-
-# =========================================================
-# 產生各法人個股資料
-# =========================================================
-
-df_amt = build_dataframe_for_codes(amt_top100_codes)
-df_fii = build_dataframe_for_codes(fii_top100_codes)
-df_sitc = build_dataframe_for_codes(sitc_top100_codes)
-
-grp_fii = build_group_summary(df_fii, "外資")
-grp_sitc = build_group_summary(df_sitc, "投信")
-grp_common = build_common_group_summary(df_fii, df_sitc)
-
-
-# =========================================================
-# 持續追蹤買進清單邏輯 (條件：模型為建議買進 且 雙法人皆買超)
-# =========================================================
-
-def update_buy_tracking_list():
-    current_track = st.session_state.buy_track_list.copy()
-    
-    sitc_map = {}
-    if not df_sitc.empty:
-        sitc_map = df_sitc.set_index("代號")["投本比(%)"].to_dict()
-
-    active_buy_codes = set()
-    
-    if not df_fii.empty:
-        for _, r in df_fii.iterrows():
-            code = str(r["代號"])
-            model_status = str(r["AI-20日模型狀態"])
-            fii_ratio = float(r["外本比(%)"])
-            sitc_ratio = float(sitc_map.get(code, 0.0))
-            
-            if "建議買進" in model_status and fii_ratio > 0 and sitc_ratio > 0:
-                active_buy_codes.add(code)
-
-    if not df_sitc.empty:
-        for _, r in df_sitc.iterrows():
-            code = str(r["代號"])
-            model_status = str(r["AI-20日模型狀態"])
-            sitc_ratio = float(r["投本比(%)"])
-            
-            fii_ratio = 0.0
-            if not df_fii.empty:
-                sub_fii = df_fii[df_fii["代號"].astype(str) == code]
-                if not sub_fii.empty:
-                    fii_ratio = float(sub_fii.iloc[0]["外本比(%)"])
-
-            if "建議買進" in model_status and fii_ratio > 0 and sitc_ratio > 0:
-                active_buy_codes.add(code)
-
-    updated_track = {}
-    for code in active_buy_codes:
-        info_row = None
-        for df_source in [df_fii, df_sitc]:
-            if not df_source.empty:
-                sub = df_source[df_source["代號"].astype(str) == code]
-                if not sub.empty:
-                    info_row = sub.iloc[0]
-                    break
-        
-        if info_row is not None:
-            updated_track[code] = {
-                "官方名稱": info_row["官方名稱"],
-                "族群": info_row["族群"],
-                "突破燈號": info_row["突破燈號"],
-                "AI-20日模型狀態": info_row["AI-20日模型狀態"],
-                "外本比(%)": info_row.get("外本比(%)", 0.0),
-                "投本比(%)": info_row.get("投本比(%)", float(sitc_map.get(code, 0.0))),
-                "雙法人合佔比(%)": info_row.get("雙法人合佔比(%)", round(info_row.get("外本比(%)", 0.0) + float(sitc_map.get(code, 0.0)), 3)),
-                "收盤價": info_row["收盤價"],
-                "漲跌幅(%)": info_row["漲跌幅(%)"],
-                "最後更新日": latest_date,
-            }
-
-    st.session_state.buy_track_list = updated_track
-    save_buy_track_db(updated_track)
-
-update_buy_tracking_list()
-
-
-# =========================================================
-# 市場共識邏輯與個股綜合觀察
-# =========================================================
-
-def build_market_consensus(d_fii, d_sitc, common_groups):
-    if d_fii.empty or d_sitc.empty:
-        return pd.DataFrame()
-
-    fii_codes = set(d_fii["代號"].astype(str))
-    sitc_codes = set(d_sitc["代號"].astype(str))
-    common_codes = fii_codes.intersection(sitc_codes)
-
-    if not common_codes:
-        return pd.DataFrame()
-
-    consensus_df = d_fii[
-        d_fii["代號"].astype(str).isin(common_codes)
-    ].copy()
-
-    if consensus_df.empty:
-        return pd.DataFrame()
-
-    sitc_ratio_map = d_sitc.set_index("代號")["投本比(%)"].to_dict()
-    consensus_df["投本比(%)"] = consensus_df["代號"].map(sitc_ratio_map).fillna(0.0)
-
-    consensus_df["雙法人合佔比(%)"] = (
-        consensus_df["外本比(%)"] + consensus_df["投本比(%)"]
-    ).round(3)
-
-    consensus_df = consensus_df[
-        consensus_df["雙法人合佔比(%)"] > 0
-    ].copy()
-
-    if consensus_df.empty:
-        return pd.DataFrame()
-
-    common_temp_map = (
-        common_groups.set_index("族群")["雙法人共同溫度"].to_dict()
-        if not common_groups.empty else {}
-    )
-
-    consensus_df["雙法人共同溫度"] = (
-        consensus_df["族群"].map(common_temp_map).fillna(0.0)
-    )
-
-    consensus_df["綜合得分"] = round(
-        np.sqrt(consensus_df["雙法人合佔比(%)"].clip(lower=0)) * 0.6
-        + np.sqrt(consensus_df["雙法人共同溫度"].clip(lower=0)) * 0.4,
-        2
-    )
-
-    return consensus_df.sort_values(
-        by=["綜合得分", "雙法人合佔比(%)"],
-        ascending=False
-    ).reset_index(drop=True)
-
-
-df_consensus = build_market_consensus(df_fii, df_sitc, grp_common)
-
-
-if search_query:
-    for d in [df_consensus, df_amt, df_fii, df_sitc]:
-        if not d.empty:
-            match = d["代號"].str.contains(search_query) | d["官方名稱"].str.contains(search_query)
-            d.drop(d.index[~match], inplace=True)
-
-
-def update_map_from_editor(edited_df):
-    if not edited_df.empty and "代號" in edited_df.columns and "族群" in edited_df.columns:
-        updated_map = st.session_state.user_industry_map.copy()
-        for _, row in edited_df.iterrows():
-            c_code = str(row["代號"]).strip()
-            c_ind = str(row["族群"]).strip() if pd.notna(row["族群"]) else ""
-            if c_ind != "":
-                updated_map[c_code] = c_ind
-            elif c_code in updated_map:
-                del updated_map[c_code]
-        st.session_state.user_industry_map = updated_map
-        save_db(updated_map)
-        st.success("✅ 族群設定已成功更新！")
-
-
-# =========================================================
-# 分頁介面
-# =========================================================
-
-tab_buy_suggest, tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-    "🎯 建議買進名單",
-    "🤝 雙法人共同擴散",
-    "🔥 雙法人共識",
-    "🌍 外資族群雷達",
-    "🏛️ 投信族群雷達",
-    "💰 成交值 TOP 100",
-    "📋 法人個股 TOP 100",
-])
-
-with tab_buy_suggest:
-    st.markdown("### 🎯 建議買進名單（雙法人皆買超 ＆ 法人佔比與燈號追蹤）")
-    st.caption(
-        "篩選邏輯：僅納入模型狀態為「建議買進」且「外資與投信皆有買超（外本比 > 0 且 投本比 > 0）」的股票；"
-        "若當日收盤價格大於前一日交易日之高點，將自動標示🔴【突破前高/過熱紅燈】。"
-    )
-
-    track_data = st.session_state.get("buy_track_list", {})
-    if track_data:
-        track_rows = []
-        for code, info in track_data.items():
-            track_rows.append({
-                "代號": code,
-                "官方名稱": info.get("官方名稱", ""),
-                "族群": info.get("族群", ""),
-                "突破燈號": info.get("突破燈號", "⚪ 正常"),
-                "AI-20日模型狀態": info.get("AI-20日模型狀態", ""),
-                "外本比(%)": info.get("外本比(%)", 0.0),
-                "投本比(%)": info.get("投本比(%)", 0.0),
-                "雙法人合佔比(%)": info.get("雙法人合佔比(%)", 0.0),
-                "收盤價": info.get("收盤價", 0.0),
-                "漲跌幅(%)": info.get("漲跌幅(%)", 0.0),
-                "最後更新日": info.get("最後更新日", ""),
-            })
-        df_track = pd.DataFrame(track_rows)
-        
-        ed_track = st.data_editor(
-            df_track,
-            use_container_width=True,
-            hide_index=True,
-            disabled=[c for c in df_track.columns if c not in ["族群"]],
-            key="ed_buy_track_list",
-        )
-        if st.button("💾 儲存建議買進名單族群修改", key="btn_save_buy_track"):
-            update_map_from_editor(ed_track)
-    else:
-        st.info("目前沒有同時符合「建議買進」且「雙法人皆買超」條件的股票。")
-
-
-with tab1:
-    st.markdown("### 🤝 雙法人共同擴散（依建議買進清單篩選）")
-    st.info(
-        "此分頁的個股明細已直接連動並過濾『建議買進名單』中的股票；"
-        "請在下方勾選您想檢視的族群，即可快速過濾對應的建議買進個股！"
-    )
-
-    track_data = st.session_state.get("buy_track_list", {})
-    if track_data:
-        track_codes = list(track_data.keys())
-        
-        buy_df_list = []
-        for c in track_codes:
-            matched_row = None
-            for df_source in [df_fii, df_sitc]:
-                if not df_source.empty:
-                    sub = df_source[df_source["代號"].astype(str) == str(c)]
-                    if not sub.empty:
-                        matched_row = sub.iloc[0].copy()
-                        break
-            if matched_row is not None:
-                buy_df_list.append(matched_row)
-
-        if buy_df_list:
-            buy_df = pd.DataFrame(buy_df_list).drop_duplicates(subset=["代號"])
-            
-            group_counts = buy_df["族群"].value_counts().reset_index()
-            group_counts.columns = ["族群", "建議買進個股數"]
-            group_counts.insert(0, "選取", False)
-
-            edited_group_counts = st.data_editor(
-                group_counts,
-                use_container_width=True,
-                hide_index=True,
-                disabled=[c for c in group_counts.columns if c != "選取"],
-                key="ed_buy_group_selection",
-            )
-
-            selected_groups = edited_group_counts[edited_group_counts["選取"] == True]["族群"].tolist()
-
-            st.markdown("---")
-            st.markdown("#### 🎯 建議買進清單中的族群個股明細")
-
-            if selected_groups:
-                filtered_buy_stocks = buy_df[buy_df["族群"].isin(selected_groups)].sort_values(by="雙法人合佔比(%)", ascending=False)
-                if not filtered_buy_stocks.empty:
-                    st.success(f"目前顯示已勾選族群：`{', '.join(selected_groups)}` 的建議買進個股")
-                    st.dataframe(filtered_buy_stocks, use_container_width=True, hide_index=True)
-                else:
-                    st.info("所選族群中目前沒有符合條件的建議買進個股。")
-            else:
-                st.caption("👆 請在上方勾選您想檢視的族群，即可在此處展開對應的建議買進個股清單。")
-        else:
-            st.info("目前『建議買進名單』中沒有可用的詳細市場數據。")
-    else:
-        st.info("目前『建議買進名單』中沒有任何股票。")
-
-
-with tab2:
-    st.markdown("### 🔥 雙法人共識")
-    st.info(
-        "外資與投信各自獨立計算族群擴散；本頁只在最後觀察兩法人共同正向的個股，"
-        "避免單一法人剛開始擴散時被另一法人尚未進場而過早排除。"
-    )
-
-    if not df_consensus.empty:
-        ed_consensus = st.data_editor(
-            df_consensus,
-            use_container_width=True,
-            hide_index=True,
-            disabled=[c for c in df_consensus.columns if c not in ["族群"]],
-            key="ed_consensus_top100",
-        )
-
-        if st.button("💾 儲存雙法人共識族群修改", key="btn_save_consensus"):
-            update_map_from_editor(ed_consensus)
-    else:
-        st.info("目前無符合條件的雙法人共識個股。")
-
-
-with tab3:
-    st.markdown("### 🌍 外資族群雷達")
-    st.caption("資料來源：外資買超 TOP 100；只把外本比 > 0 的股票視為正向籌碼。")
-
-    if not grp_fii.empty:
-        st.dataframe(grp_fii, use_container_width=True, hide_index=True)
-
-        st.markdown("#### 外資族群正向個股")
-        positive_fii = df_fii[df_fii["外本比(%)"] > 0].copy()
-
-        if not positive_fii.empty:
-            ed_fii_positive = st.data_editor(
-                positive_fii,
-                use_container_width=True,
-                hide_index=True,
-                disabled=[c for c in positive_fii.columns if c not in ["族群"]],
-                key="ed_fii_positive",
-            )
-
-            if st.button("💾 儲存外資族群修改", key="btn_save_fii"):
-                update_map_from_editor(ed_fii_positive)
-        else:
-            st.info("目前外資 TOP 100 中沒有外本比 > 0 的資料。")
-    else:
-        st.info("目前無外資族群資料。")
-
-
-with tab4:
-    st.markdown("### 🏛️ 投信族群雷達")
-    st.caption("資料來源：投信買超 TOP 100；只把投本比 > 0 的股票視為正向籌碼。")
-
-    if not grp_sitc.empty:
-        st.dataframe(grp_sitc, use_container_width=True, hide_index=True)
-
-        st.markdown("#### 投信族群正向個股")
-        positive_sitc = df_sitc[df_sitc["投本比(%)"] > 0].copy()
-
-        if not positive_sitc.empty:
-            ed_sitc_positive = st.data_editor(
-                positive_sitc,
-                use_container_width=True,
-                hide_index=True,
-                disabled=[c for c in positive_sitc.columns if c not in ["族群"]],
-                key="ed_sitc_positive",
-            )
-
-            if st.button("💾 儲存投信族群修改", key="btn_save_sitc"):
-                update_map_from_editor(ed_sitc_positive)
-        else:
-            st.info("目前投信 TOP 100 中沒有投本比 > 0 的資料。")
-    else:
-        st.info("目前無投信族群資料。")
-
-
-with tab5:
-    st.markdown("### 💰 成交值 TOP 100")
-    st.caption("成交值不直接決定法人籌碼強度；在族群雷達中作為『市場注意力』的獨立確認因子。")
-
-    if not df_amt.empty:
-        ed_amt = st.data_editor(
-            df_amt,
-            use_container_width=True,
-            hide_index=True,
-            disabled=[c for c in df_amt.columns if c not in ["族群"]],
-            key="ed_amt_top100",
-        )
-
-        if st.button("💾 儲存成交值族群修改", key="btn_save_amt"):
-            update_map_from_editor(ed_amt)
-    else:
-        st.info("目前無符合條件的成交值資料。")
-
-
-with tab6:
-    st.markdown("### 📋 法人個股 TOP 100")
-
-    st.markdown("#### 🌍 外資買超 TOP 100")
-    if not df_fii.empty:
-        ed_fii = st.data_editor(
-            df_fii,
-            use_container_width=True,
-            hide_index=True,
-            disabled=[c for c in df_fii.columns if c not in ["族群"]],
-            key="ed_fii_top100",
-        )
-        if st.button("💾 儲存外資個股族群修改", key="btn_save_fii_top100"):
-            update_map_from_editor(ed_fii)
-    else:
-        st.info("目前無符合條件的外資買超資料。")
-
-    st.markdown("#### 🏛️ 投信族群雷達")
-    if not df_sitc.empty:
-        ed_sitc = st.data_editor(
-            df_sitc,
-            use_container_width=True,
-            hide_index=True,
-            disabled=[c for c in df_sitc.columns if c not in ["族群"]],
-            key="ed_sitc_top100",
-        )
-        if st.button("💾 儲存投信個股族群修改", key="btn_save_sitc_top100"):
-            update_map_from_editor(ed_sitc)
-    else:
-        st.info("目前無符合條件的投信買超資料。")
+            sqrt_strength_sum = float(sqrt_values

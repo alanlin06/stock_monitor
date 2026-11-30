@@ -153,7 +153,6 @@ def _parse_mi_index_payload(data):
                 elif "漲跌價差" in col_name:
                     idx_chg = i
 
-            # 確保這張表確實是每日收盤行情表
             if "收盤價" not in "".join(fields):
                 continue
 
@@ -271,7 +270,6 @@ def fetch_market_data():
     }
 
     now = datetime.now()
-    # 平行探測過去 65 個日曆日，找出有實際收盤行情的交易日
     candidate_dates = [
         (now - timedelta(days=i)).strftime("%Y%m%d")
         for i in range(65)
@@ -300,7 +298,6 @@ def fetch_market_data():
             if parsed:
                 market_by_date[d_str] = parsed
 
-    # 依日期由新到舊排序，取最多 30 個有效交易日
     valid_dates = sorted(market_by_date.keys(), reverse=True)[:30]
     if not valid_dates:
         return {}, {}, {}, [], {}, {}, {}
@@ -312,7 +309,6 @@ def fetch_market_data():
     today_dict = historical_market[latest_date]
     prev_dict = historical_market[prev_date]
 
-    # 針對已確認的交易日（前 10 個交易日）平行抓取 T86，嚴格綁定對應日期 d_str
     inst_target_dates = valid_dates[:10]
 
     def fetch_t86_for_date(d_str):
@@ -337,7 +333,6 @@ def fetch_market_data():
 
     latest_inst = historical_inst.get(latest_date, {})
 
-    # 依已排序交易日（由最新往回）計算連續買超天數
     fii_consec_days = {}
     sitc_consec_days = {}
 
@@ -1068,4 +1063,24 @@ with tab6:
             df_fii,
             use_container_width=True,
             hide_index=True,
-            disabled=[c for c in df_fii.columns if c not
+            disabled=[c for c in df_fii.columns if c not in ["族群"]],
+            key="ed_fii_top100",
+        )
+        if st.button("💾 儲存外資個股族群修改", key="btn_save_fii_top100"):
+            update_map_from_editor(ed_fii)
+    else:
+        st.info("目前無符合條件的外資買超資料。")
+
+    st.markdown("#### 🏛️ 投信買超 TOP 100")
+    if not df_sitc.empty:
+        ed_sitc = st.data_editor(
+            df_sitc,
+            use_container_width=True,
+            hide_index=True,
+            disabled=[c for c in df_sitc.columns if c not in ["族群"]],
+            key="ed_sitc_top100",
+        )
+        if st.button("💾 儲存投信個股族群修改", key="btn_save_sitc_top100"):
+            update_map_from_editor(ed_sitc)
+    else:
+        st.info("目前無符合條件的投信買超資料。")
